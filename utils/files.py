@@ -1,6 +1,16 @@
 """File system utilities."""
 
 import re
+from pathlib import Path
+
+
+def read_text_with_encoding_fallback(path: Path) -> tuple[str, bool]:
+    """Read UTF-8 text, falling back to Windows-1252 for legacy files."""
+    content = path.read_bytes()
+    try:
+        return content.decode("utf-8"), False
+    except UnicodeDecodeError:
+        return content.decode("cp1252", errors="replace"), True
 
 
 def sanitize_filename(name: str) -> str:

@@ -1029,6 +1029,8 @@ async function pollProgress(cardElement) {
             if (data.markdown) filesHTML += createFileResultHTML('Markdown', data.markdown);
             if (data.plaintext) filesHTML += createFileResultHTML('Plain Text', data.plaintext);
             if (data.json) filesHTML += createFileResultHTML('JSON', data.json);
+            if (data.jsonl) filesHTML += createFileResultHTML('JSONL', data.jsonl);
+            if (data.toon) filesHTML += createFileResultHTML('TOON', data.toon);
             if (data.chunks) filesHTML += createFileResultHTML('Chunks', data.chunks);
 
             cardElement.querySelector('.result-files').innerHTML = filesHTML;
@@ -1054,10 +1056,11 @@ async function pollProgress(cardElement) {
 
 function createFileResultHTML(label, path) {
     const escapedPath = path.replace(/'/g, "\\'");
+    const fileName = path.split(/[\\/]/).pop() || path;
     return `
         <div class="flex items-center gap-3 px-4 py-3 bg-zinc-50 rounded-lg text-sm">
             <span class="font-medium text-zinc-700 min-w-[70px]">${label}</span>
-            <span class="flex-1 font-mono text-xs text-zinc-500 truncate" title="${path}">${path}</span>
+            <span class="flex-1 font-mono text-xs text-zinc-500 truncate" title="${fileName}">${fileName}</span>
             <button class="px-2 py-1 text-xs font-medium text-oreilly-blue hover:bg-oreilly-blue-light rounded transition-colors" onclick="revealFile('${escapedPath}')">Reveal</button>
         </div>
     `;

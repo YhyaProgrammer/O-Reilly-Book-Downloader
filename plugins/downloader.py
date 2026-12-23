@@ -3,6 +3,7 @@
 import json
 import shutil
 import time
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -10,6 +11,7 @@ from typing import Callable
 from bs4 import BeautifulSoup
 from plugins.base import Plugin
 from plugins.chunking import ChunkConfig
+from utils.files import sanitize_filename
 
 
 @dataclass
@@ -271,7 +273,7 @@ class DownloaderPlugin(Plugin):
         oebps = output_plugin.get_oebps_dir(book_dir)
         state_path = book_dir / ".download_state.json"
         expected_state = {
-            "version": 1,
+            "version": 2,
             "book_id": book_id,
             "chapter_signature": [
                 {
@@ -521,11 +523,14 @@ class DownloaderPlugin(Plugin):
             chapters_count=len(chapters_data),
         )
 
+        epub_path = None
+
         # EPUB
         if "epub" in formats:
             cached_epub = get_completed_output("epub")
             if cached_epub:
                 result.files["epub"] = cached_epub
+                epub_path = Path(cached_epub)
             else:
                 report("generating_epub", 90)
                 epub_plugin = self.kernel["epub"]
@@ -557,6 +562,17 @@ class DownloaderPlugin(Plugin):
         # PDF
         if "pdf" in formats or "all" in formats or "pdf-chapters" in formats:
             pdf_plugin = self.kernel["pdf"]
+            if epub_path is None:
+                report("generating_epub", 89, "Preparing EPUB for PDF conversion")
+                epub_path = self.kernel["epub"].generate(
+                    book_info=book_info,
+                    chapters=chapters,
+                    toc=toc,
+                    output_dir=book_dir,
+                    css_files=css_list,
+                    cover_image="cover.jpg",
+                    clean_build_files=False,
+                )
 
             if "pdf-chapters" in formats:
                 cached_pdf = get_completed_output("pdf-chapters")
@@ -570,6 +586,7 @@ class DownloaderPlugin(Plugin):
                         output_dir=book_dir,
                         css_files=css_list,
                         skip_existing=resume_outputs,
+                        epub_path=epub_path,
                     )
                     result.files["pdf"] = [str(p) for p in pdf_paths]
                     save_completed_output("pdf-chapters", result.files["pdf"])
@@ -586,6 +603,7 @@ class DownloaderPlugin(Plugin):
                         output_dir=book_dir,
                         css_files=css_list,
                         cover_image="cover.jpg",
+                        epub_path=epub_path,
                     )
                     result.files["pdf"] = str(pdf_path)
                     save_completed_output("pdf", result.files["pdf"])
@@ -626,6 +644,11 @@ class DownloaderPlugin(Plugin):
                 result.files["json"] = str(json_path)
                 save_completed_output("json", result.files["json"])
 
+        if "jsonl" in formats and "json" in result.files:
+            jsonl_path = Path(result.files["json"]).with_suffix(".jsonl")
+            if jsonl_path.is_file():
+                result.files["jsonl"] = str(jsonl_path)
+
         # TOON
         if "toon" in formats:
             cached_toon = get_completed_output("toon")
@@ -659,12 +682,108 @@ class DownloaderPlugin(Plugin):
                 result.files["chunks"] = str(chunks_path)
                 save_completed_output("chunks", result.files["chunks"])
 
-        if "epub" in formats:
-            self.kernel["epub"].cleanup_build_artifacts(book_dir)
         state["stage"] = "completed"
         self._save_resume_state(state_path, state)
+        result.files = self._publish_outputs(
+            result.files, book_dir, output_dir, book_info, book_id
+        )
+        result.output_dir = output_dir
+        shutil.rmtree(book_dir)
         report("completed", 100)
         return result
+
+    @staticmethod
+    def _publish_outputs(
+        files: dict,
+        book_dir: Path,
+        output_dir: Path,
+        book_info: dict,
+        book_id: str,
+    ) -> dict:
+        published_files = {}
+        safe_book_id = sanitize_filename(book_id) or "book"
+        title = sanitize_filename(book_info.get("title", book_id)) or safe_book_id
+
+        for key, value in files.items():
+            is_archive = isinstance(value, list)
+            if is_archive:
+                source_paths = [Path(path) for path in value]
+                archive_name = f"{title} - {key} chapters.zip"
+                source_dir = None
+            else:
+                source_path = Path(value)
+                if source_path.is_dir():
+                    source_paths = []
+                    source_dir = source_path
+                    archive_label = {
+                        "markdown": "Markdown",
+                        "plaintext": "Plain Text",
+                    }.get(key, key)
+                    archive_name = f"{title} - {archive_label}.zip"
+                else:
+                    source_paths = [source_path]
+                    source_dir = None
+                    archive_name = ""
+
+            is_archive = is_archive or source_dir is not None
+            if is_archive:
+                archive_path = book_dir / f".publish-{key}.zip"
+                with zipfile.ZipFile(
+                    archive_path, "w", compression=zipfile.ZIP_DEFLATED
+                ) as archive:
+                    if source_dir is not None:
+                        source_paths = sorted(
+                            path for path in source_dir.rglob("*") if path.is_file()
+                        )
+                    for source_path in source_paths:
+                        archive.write(
+                            source_path,
+                            source_path.relative_to(book_dir).as_posix(),
+                        )
+
+                    if key == "markdown":
+                        images_dir = book_dir / "OEBPS" / "Images"
+                        if images_dir.is_dir():
+                            for image_path in sorted(images_dir.iterdir()):
+                                if image_path.is_file():
+                                    archive.write(
+                                        image_path,
+                                        image_path.relative_to(book_dir).as_posix(),
+                                    )
+                source_path = archive_path
+                source_paths = [source_path]
+                archive_name = sanitize_filename(archive_name)
+
+            if not source_paths:
+                published_files[key] = []
+                continue
+
+            final_paths = []
+            for source_path in source_paths:
+                if not source_path.is_file():
+                    raise FileNotFoundError(
+                        f"Expected output file was not created: {source_path}"
+                    )
+                destination_name = archive_name or source_path.name
+                destination = output_dir / destination_name
+                if destination.exists():
+                    destination = output_dir / (
+                        f"{Path(destination_name).stem}-{safe_book_id}"
+                        f"{Path(destination_name).suffix}"
+                    )
+                    index = 2
+                    while destination.exists():
+                        destination = output_dir / (
+                            f"{Path(destination_name).stem}-{safe_book_id}-{index}"
+                            f"{Path(destination_name).suffix}"
+                        )
+                        index += 1
+                shutil.move(str(source_path), str(destination))
+                final_paths.append(str(destination))
+
+            published_files[key] = final_paths[0]
+
+        return published_files
 
     def _cleanup_on_cancel(self, book_dir: Path):
         """Clean up partially downloaded book on cancellation."""

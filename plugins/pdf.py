@@ -1,14 +1,21 @@
-"""PDF generation plugin using WeasyPrint."""
+"""PDF generation plugin that renders book EPUB content."""
 
 import html
+import os
 import posixpath
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
+import zipfile
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Generator
 from urllib.parse import unquote, urlsplit
 
 from bs4 import BeautifulSoup
-from utils.files import sanitize_filename
+from utils.files import read_text_with_encoding_fallback, sanitize_filename
 
 from .base import Plugin
 
@@ -73,7 +80,7 @@ def _patch_macos_homebrew_dylib_loading():
 
 
 class PdfPlugin(Plugin):
-    """Generates PDF from downloaded book content using WeasyPrint."""
+    """Generate PDFs from EPUB content using a browser or fallback renderer."""
 
     def __init__(self):
         self._weasyprint = None
@@ -103,6 +110,7 @@ class PdfPlugin(Plugin):
         output_dir: Path,
         css_files: list[str],
         cover_image: str | None = None,
+        epub_path: Path | None = None,
     ) -> Path:
         """
         Generate a single PDF containing all chapters.
@@ -114,32 +122,73 @@ class PdfPlugin(Plugin):
             output_dir: Path to output/{book_id}/ directory
             css_files: List of CSS filenames in OEBPS/Styles/
             cover_image: Optional cover image filename in OEBPS/Images/
+            epub_path: Optional EPUB archive used as the PDF source.
 
         Returns:
             Path to generated PDF file
         """
         output_dir = Path(output_dir)
-        oebps = output_dir / "OEBPS"
-
-        html_content = self._build_combined_html(
-            book_info=book_info,
-            chapters=chapters,
-            toc=toc,
-            oebps=oebps,
-            css_files=css_files,
-            cover_image=cover_image,
-        )
-
         title = book_info.get("title", "book")
         safe_title = sanitize_filename(title)
         pdf_path = output_dir / f"{safe_title}.pdf"
 
-        self._write_pdf(html_content, oebps, pdf_path)
+        with self._epub_oebps(output_dir, epub_path) as oebps:
+            html_content = self._build_combined_html(
+                book_info=book_info,
+                chapters=chapters,
+                toc=toc,
+                oebps=oebps,
+                css_files=css_files,
+                cover_image=cover_image,
+            )
+            self._write_pdf(html_content, oebps, pdf_path)
 
         return pdf_path
 
+    @contextmanager
+    def _epub_oebps(
+        self, output_dir: Path, epub_path: Path | None
+    ) -> Generator[Path, None, None]:
+        if epub_path is None:
+            yield output_dir / "OEBPS"
+            return
+
+        with tempfile.TemporaryDirectory(prefix="oreilly-epub-pdf-") as temp_dir:
+            extraction_dir = Path(temp_dir).resolve()
+            with zipfile.ZipFile(epub_path) as epub_file:
+                for member in epub_file.infolist():
+                    target = (extraction_dir / member.filename).resolve()
+                    try:
+                        target.relative_to(extraction_dir)
+                    except ValueError as error:
+                        raise ValueError(
+                            f"Unsafe path in EPUB archive: {member.filename}"
+                        ) from error
+                    epub_file.extract(member, extraction_dir)
+
+            oebps = extraction_dir / "OEBPS"
+            if not oebps.is_dir():
+                raise ValueError(f"EPUB archive is missing OEBPS: {epub_path}")
+            yield oebps
+
     def _write_pdf(self, html_content: str, base_dir: Path, output_path: Path) -> None:
         temporary_path = output_path.with_name(f".{output_path.name}.tmp")
+
+        browser = self._browser_pdf_executable()
+        if browser:
+            try:
+                self._write_browser_pdf(
+                    html_content, base_dir, temporary_path, browser
+                )
+                temporary_path.replace(output_path)
+                return
+            except Exception as browser_error:
+                if temporary_path.exists():
+                    temporary_path.unlink()
+                print(
+                    "[pdf] Browser PDF rendering failed; "
+                    f"trying WeasyPrint ({browser_error})"
+                )
 
         try:
             self.weasyprint.HTML(
@@ -166,8 +215,91 @@ class PdfPlugin(Plugin):
         temporary_path.replace(output_path)
 
     @staticmethod
+    def _browser_pdf_executable() -> Path | None:
+        candidates = []
+        if os.name == "nt":
+            for variable in ("PROGRAMFILES(X86)", "PROGRAMFILES", "LOCALAPPDATA"):
+                base_dir = os.environ.get(variable)
+                if base_dir:
+                    candidates.append(
+                        Path(base_dir) / "Microsoft" / "Edge" / "Application" / "msedge.exe"
+                    )
+        elif sys.platform == "darwin":
+            candidates.append(
+                Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge")
+            )
+
+        for candidate in candidates:
+            if candidate.is_file():
+                return candidate
+
+        for command in (
+            "msedge",
+            "microsoft-edge",
+            "google-chrome",
+            "chromium",
+            "chromium-browser",
+        ):
+            executable = shutil.which(command)
+            if executable:
+                return Path(executable)
+        return None
+
+    @staticmethod
+    def _write_browser_pdf(
+        html_content: str,
+        base_dir: Path,
+        output_path: Path,
+        browser: Path,
+    ) -> None:
+        html_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                suffix=".html",
+                dir=base_dir,
+                delete=False,
+            ) as html_file:
+                html_file.write(html_content)
+                html_path = Path(html_file.name)
+
+            with tempfile.TemporaryDirectory(prefix="oreilly-browser-profile-") as profile_dir:
+                result = subprocess.run(
+                    [
+                        str(browser),
+                        "--headless=new",
+                        "--disable-gpu",
+                        "--no-first-run",
+                        "--no-default-browser-check",
+                        f"--user-data-dir={profile_dir}",
+                        f"--print-to-pdf={output_path}",
+                        "--no-pdf-header-footer",
+                        html_path.as_uri(),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                    check=False,
+                )
+            if result.returncode != 0 or not output_path.is_file():
+                details = result.stderr.strip() or result.stdout.strip()
+                raise RuntimeError(
+                    f"Browser PDF rendering failed (exit {result.returncode}): "
+                    f"{details}"
+                )
+            with output_path.open("rb") as pdf_file:
+                if pdf_file.read(5) != b"%PDF-":
+                    raise RuntimeError("Browser did not produce a valid PDF")
+        finally:
+            if html_path and html_path.exists():
+                html_path.unlink()
+
+    @staticmethod
     def _write_fpdf_pdf(html_content: str, base_dir: Path, output_path: Path) -> None:
         from fpdf import FPDF
+        from fpdf.fonts import TextStyle
+        from fpdf.html import HTML2FPDF
 
         soup = BeautifulSoup(html_content, "lxml")
         for element in soup(["head", "style", "script", "link", "meta", "svg", "noscript"]):
@@ -195,29 +327,52 @@ class PdfPlugin(Plugin):
                 "html", "body", "main", "article", "section", "div",
                 "header", "footer", "figure", "figcaption",
             }:
+                if element.get("id"):
+                    marker = soup.new_tag("span", id=element["id"])
+                    element.insert(0, marker)
                 element.unwrap()
                 continue
             element.attrs = {
                 key: value
                 for key, value in element.attrs.items()
-                if key in {"href", "src", "alt", "title", "colspan", "rowspan", "width", "height"}
+                if key in {
+                    "href", "src", "alt", "title", "id", "colspan", "rowspan",
+                    "width", "height",
+                }
             }
+
+        class NamedAnchorHTML2FPDF(HTML2FPDF):
+            def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                destination = dict(attrs).get("id")
+                if destination:
+                    self.pdf.set_link(
+                        name=destination,
+                        y=self.pdf.y,
+                        page=self.pdf.page,
+                    )
+                super().handle_starttag(tag, attrs)
 
         pdf = FPDF(format="A4")
         pdf.set_margins(18, 18, 18)
         pdf.set_auto_page_break(auto=True, margin=18)
+        pdf.HTML2FPDF_CLASS = NamedAnchorHTML2FPDF
         font_files = PdfPlugin._fallback_font_files()
+        font_family = "helvetica"
+        tag_styles: dict[str, TextStyle] = {}
         if font_files:
             for style in ("", "B", "I", "BI"):
                 pdf.add_font("BookSans", style=style, fname=str(font_files.get(style, font_files[""])))
-            pdf.set_font("BookSans", size=10)
-        else:
-            pdf.set_font("helvetica", size=10)
+            font_family = "BookSans"
+            tag_styles = {
+                "code": TextStyle(font_family=font_family),
+                "pre": TextStyle(font_family=font_family),
+            }
+        pdf.set_font(font_family, size=10)
         pdf.add_page()
 
         body = soup.body
         body_html = "".join(str(child) for child in body.contents) if body else str(soup)
-        pdf.write_html(body_html)
+        pdf.write_html(body_html, tag_styles=tag_styles)
         pdf.output(str(output_path))
 
     @staticmethod
@@ -257,6 +412,7 @@ class PdfPlugin(Plugin):
         output_dir: Path,
         css_files: list[str],
         skip_existing: bool = False,
+        epub_path: Path | None = None,
     ) -> list[Path]:
         """
         Generate individual PDF files for each chapter.
@@ -266,31 +422,32 @@ class PdfPlugin(Plugin):
             chapters: List of chapter dicts with filename, title, order
             output_dir: Path to output/{book_id}/ directory
             css_files: List of CSS filenames in OEBPS/Styles/
+            epub_path: Optional EPUB to use as the source for PDF rendering.
 
         Returns:
             List of paths to generated PDF files
         """
         output_dir = Path(output_dir)
-        oebps = output_dir / "OEBPS"
         pdf_dir = output_dir / "PDF"
         pdf_dir.mkdir(exist_ok=True)
-
-        # Load CSS
-        print_css = self._get_print_css()
-        original_css = self._load_css_files(oebps, css_files)
-
         pdf_paths = []
 
-        for i, chapter in enumerate(chapters):
-            xhtml_path = oebps / chapter["filename"].replace(".html", ".xhtml")
-            if not xhtml_path.exists():
-                continue
+        with self._epub_oebps(output_dir, epub_path) as oebps:
+            print_css = self._get_print_css()
+            original_css = self._load_css_files(oebps, css_files)
 
-            body = self._extract_chapter_body(xhtml_path, oebps)
-            chapter_title = self._escape_html(chapter.get("title", f"Chapter {i+1}"))
-            lang_attr, cjk_css = self._get_language_style(book_info)
+            for i, chapter in enumerate(chapters):
+                xhtml_path = oebps / chapter["filename"].replace(".html", ".xhtml")
+                if not xhtml_path.exists():
+                    continue
 
-            chapter_html = f'''<!DOCTYPE html>
+                body = self._extract_chapter_body(xhtml_path, oebps)
+                chapter_title = self._escape_html(
+                    chapter.get("title", f"Chapter {i+1}")
+                )
+                lang_attr, cjk_css = self._get_language_style(book_info)
+
+                chapter_html = f'''<!DOCTYPE html>
 <html lang="{lang_attr}">
 <head>
     <meta charset="utf-8">
@@ -307,17 +464,18 @@ class PdfPlugin(Plugin):
 </body>
 </html>'''
 
-            # Create filename with order prefix
-            safe_title = sanitize_filename(chapter.get("title", f"chapter_{i+1}"))
-            pdf_filename = f"{i+1:03d}_{safe_title}.pdf"
-            pdf_path = pdf_dir / pdf_filename
+                safe_title = sanitize_filename(
+                    chapter.get("title", f"chapter_{i+1}")
+                )
+                pdf_filename = f"{i+1:03d}_{safe_title}.pdf"
+                pdf_path = pdf_dir / pdf_filename
 
-            if skip_existing and self._is_pdf_file(pdf_path):
+                if skip_existing and self._is_pdf_file(pdf_path):
+                    pdf_paths.append(pdf_path)
+                    continue
+
+                self._write_pdf(chapter_html, oebps, pdf_path)
                 pdf_paths.append(pdf_path)
-                continue
-
-            self._write_pdf(chapter_html, oebps, pdf_path)
-            pdf_paths.append(pdf_path)
 
         return pdf_paths
 
@@ -447,7 +605,7 @@ class PdfPlugin(Plugin):
 
     def _extract_chapter_body(self, xhtml_path: Path, oebps: Path) -> str:
         """Extract body content from XHTML file, with URLs relative to OEBPS."""
-        content = xhtml_path.read_text(encoding="utf-8")
+        content, _ = read_text_with_encoding_fallback(xhtml_path)
 
         # Find <body> content
         body_match = re.search(
@@ -488,7 +646,7 @@ class PdfPlugin(Plugin):
                 css_parts.append(re.sub(
                     r'url\(\s*(["\']?)([^)"\']+)\1\s*\)',
                     lambda m: f'url("{self._rebase_url(m.group(2).strip(), "Styles")}")',
-                    css_path.read_text(encoding="utf-8"),
+                    read_text_with_encoding_fallback(css_path)[0],
                 ))
 
         return "\n".join(css_parts)

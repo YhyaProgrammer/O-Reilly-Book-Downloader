@@ -9,6 +9,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from .base import Plugin
 from utils import sanitize_filename, slugify
+from utils.files import read_text_with_encoding_fallback
 
 
 class EpubPlugin(Plugin):
@@ -278,11 +279,13 @@ class EpubPlugin(Plugin):
             if not document.exists():
                 continue
             document_name = document.relative_to(oebps).as_posix()
-            content = document.read_text(encoding="utf-8")
+            content, normalized_encoding = read_text_with_encoding_fallback(
+                document
+            )
             rewritten = self._rewrite_resource_references(
                 content, document_name, resource_names
             )
-            if rewritten != content:
+            if rewritten != content or normalized_encoding:
                 document.write_text(rewritten, encoding="utf-8")
 
     def _rewrite_resource_references(
