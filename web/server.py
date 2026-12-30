@@ -1,16 +1,19 @@
 """Web server for O'Reilly Ingest."""
 
 import json
+import os
+import queue
 import re
+import tempfile
 import threading
 import traceback
+import uuid
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from core import Kernel, create_default_kernel
 from plugins import ChunkConfig
-from plugins.downloader import DownloadProgress
 import config
 
 
@@ -20,7 +23,9 @@ class DownloaderHandler(SimpleHTTPRequestHandler):
     kernel: Kernel = None
     download_progress: dict = {}
     _progress_lock = threading.Lock()
-    _cancel_requested: bool = False
+    _cookie_lock = threading.Lock()
+    _download_jobs: dict = {}
+    _download_queue = queue.Queue()
 
     @classmethod
     def _set_progress(cls, data: dict):
@@ -42,7 +47,9 @@ class DownloaderHandler(SimpleHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
 
-        if path == "/api/status":
+        if path == "/api/health":
+            self._send_json({"status": "ok"})
+        elif path == "/api/status":
             self._handle_status()
         elif path == "/api/search":
             params = parse_qs(parsed.query)
@@ -56,7 +63,8 @@ class DownloaderHandler(SimpleHTTPRequestHandler):
         elif match := re.match(r"/api/book/([^/]+)$", path):
             self._handle_book_info(match.group(1))
         elif path == "/api/progress":
-            self._handle_progress()
+            params = parse_qs(parsed.query)
+            self._handle_progress(params.get("job_id", [None])[0])
         elif path == "/api/settings":
             self._handle_get_settings()
         elif path == "/api/formats":
@@ -83,7 +91,7 @@ class DownloaderHandler(SimpleHTTPRequestHandler):
         elif self.path == "/api/cookies":
             self._handle_cookies(data)
         elif self.path == "/api/cancel":
-            self._handle_cancel()
+            self._handle_cancel(data)
         elif self.path == "/api/reveal":
             self._handle_reveal(data)
         elif self.path == "/api/settings/output-dir":
@@ -148,9 +156,16 @@ class DownloaderHandler(SimpleHTTPRequestHandler):
         except Exception as e:
             self._send_json({"error": str(e)}, 400)
 
-    def _handle_progress(self):
+    def _handle_progress(self, job_id: str | None = None):
         with self._progress_lock:
-            self._send_json(dict(self.download_progress))
+            if job_id:
+                progress = self._download_jobs.get(job_id)
+                if progress is None:
+                    self._send_json({"error": "Download job not found"}, 404)
+                    return
+                self._send_json(dict(progress))
+            else:
+                self._send_json(dict(self.download_progress))
 
     def _handle_get_settings(self):
         """Return current settings."""
@@ -203,20 +218,60 @@ class DownloaderHandler(SimpleHTTPRequestHandler):
             self._send_json({"error": "Invalid cookie data"}, 400)
             return
 
+        temporary_path = None
         try:
-            config.COOKIES_FILE.write_text(json.dumps(data, indent=2))
-            self.kernel.http.reload_cookies()
+            config.COOKIES_FILE.parent.mkdir(parents=True, exist_ok=True)
+            with self._cookie_lock:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=config.COOKIES_FILE.parent,
+                    prefix=".cookies-",
+                    suffix=".tmp",
+                    delete=False,
+                ) as cookie_file:
+                    temporary_path = Path(cookie_file.name)
+                    json.dump(data, cookie_file, indent=2)
+                    cookie_file.flush()
+                    os.fsync(cookie_file.fileno())
+
+                temporary_path.replace(config.COOKIES_FILE)
+                temporary_path = None
+                self.kernel.http.reload_cookies()
             self._send_json({"success": True})
         except Exception as e:
+            if temporary_path and temporary_path.exists():
+                try:
+                    temporary_path.unlink()
+                except OSError as cleanup_error:
+                    print(f"[cookies] Could not remove temporary file: {cleanup_error}")
             self._send_json({"error": str(e)}, 500)
 
-    def _handle_cancel(self):
-        """Request cancellation of the current download."""
+    def _handle_cancel(self, data: dict):
+        """Request cancellation of a queued or active download."""
+        job_id = data.get("job_id")
         with self._progress_lock:
-            status = self.download_progress.get("status")
-            if status and status not in ("completed", "error", "cancelled"):
-                DownloaderHandler._cancel_requested = True
+            job = self._download_jobs.get(job_id) if job_id else None
+            if job and job.get("status") not in ("completed", "error", "cancelled"):
+                job["cancel_requested"] = True
+                if job.get("status") == "queued":
+                    job.update({"status": "cancelled", "message": "Download cancelled"})
+                if self.download_progress.get("job_id") == job_id:
+                    self.download_progress = dict(job)
                 self._send_json({"success": True, "message": "Cancel requested"})
+            elif not job_id:
+                active_ids = [
+                    queued_id
+                    for queued_id, queued_job in self._download_jobs.items()
+                    if queued_job.get("status") not in (
+                        "queued", "completed", "error", "cancelled"
+                    )
+                ]
+                if active_ids:
+                    self._download_jobs[active_ids[-1]]["cancel_requested"] = True
+                    self._send_json({"success": True, "message": "Cancel requested"})
+                else:
+                    self._send_json({"success": False, "message": "No active download"})
             else:
                 self._send_json({"success": False, "message": "No active download"})
 
@@ -276,86 +331,101 @@ class DownloaderHandler(SimpleHTTPRequestHandler):
         else:
             output_dir = output_plugin.get_default_dir()
 
-        # Check if already downloading
-        with self._progress_lock:
-            status = self.download_progress.get("status")
-            if status and status not in ("completed", "error", "cancelled"):
-                self._send_json({"error": "Download already in progress"}, 409)
-                return
-
         # Parse formats using plugin (single source of truth)
         from plugins.downloader import DownloaderPlugin
         formats = DownloaderPlugin.parse_formats(output_format)
-        print(f"[DEBUG] Parsed formats: {formats}")
-
-        # Start download in background thread
-        thread = threading.Thread(
-            target=self._download_book_async,
-            args=(book_id, output_dir, formats, selected_chapters, skip_images, chunk_config),
-            daemon=True,
-        )
-        thread.start()
-
-        # Return immediately
-        self._send_json({"status": "started", "book_id": book_id})
-
-    def _download_book_async(
-        self,
-        book_id: str,
-        output_dir: Path,
-        formats: list[str],
-        selected_chapters: list | None,
-        skip_images: bool,
-        chunk_config: ChunkConfig | None,
-    ):
-        """Background download wrapper with error handling."""
-        # Reset cancel flag
-        DownloaderHandler._cancel_requested = False
-
-        try:
-            downloader = self.kernel["downloader"]
-            result = downloader.download(
-                book_id=book_id,
-                output_dir=output_dir,
-                formats=formats,
-                selected_chapters=selected_chapters,
-                skip_images=skip_images,
-                chunk_config=chunk_config,
-                progress_callback=self._on_progress,
-                cancel_check=lambda: DownloaderHandler._cancel_requested,
-            )
-
-            self._set_progress(
-                {
-                    "status": "completed",
-                    "book_id": result.book_id,
-                    "title": result.title,
-                    "percentage": 100,
-                    **result.files,
-                }
-            )
-        except Exception as e:
-            traceback.print_exc()
-            error_msg = str(e)
-            if "cancelled" in error_msg.lower():
-                self._set_progress({"status": "cancelled", "error": error_msg})
-            else:
-                self._set_progress({"status": "error", "error": error_msg})
-
-    def _on_progress(self, progress: DownloadProgress):
-        """Handle progress updates from the downloader plugin."""
-        self._set_progress(
+        job_id = uuid.uuid4().hex
+        job = {
+            "job_id": job_id,
+            "status": "queued",
+            "book_id": book_id,
+            "percentage": 0,
+            "message": "Waiting in download queue",
+            "cancel_requested": False,
+        }
+        with self._progress_lock:
+            self._download_jobs[job_id] = job
+            self.download_progress = dict(job)
+        self._download_queue.put(
             {
-                "status": progress.status,
-                "book_id": progress.book_id,
-                "percentage": progress.percentage,
-                "message": progress.message,
-                "eta_seconds": progress.eta_seconds,
-                "current_chapter": progress.current_chapter,
-                "total_chapters": progress.total_chapters,
-                "chapter_title": progress.chapter_title,
+                "job_id": job_id,
+                "book_id": book_id,
+                "output_dir": output_dir,
+                "formats": formats,
+                "selected_chapters": selected_chapters,
+                "skip_images": skip_images,
+                "chunk_config": chunk_config,
             }
         )
+        self._send_json({"status": "queued", "book_id": book_id, "job_id": job_id})
+
+    @classmethod
+    def _set_job_progress(cls, job_id: str, data: dict):
+        with cls._progress_lock:
+            job = cls._download_jobs[job_id]
+            job.update(data)
+            job["job_id"] = job_id
+            cls.download_progress = dict(job)
+
+    @classmethod
+    def _is_cancel_requested(cls, job_id: str) -> bool:
+        with cls._progress_lock:
+            return cls._download_jobs[job_id]["cancel_requested"]
+
+    @classmethod
+    def _run_download_queue(cls):
+        """Run one download at a time so all jobs safely share the cookie session."""
+        while True:
+            task = cls._download_queue.get()
+            job_id = task["job_id"]
+            try:
+                with cls._progress_lock:
+                    job = cls._download_jobs[job_id]
+                    if job["status"] == "cancelled":
+                        continue
+                    job.update({"status": "starting", "message": "Starting download"})
+                    cls.download_progress = dict(job)
+
+                downloader = cls.kernel["downloader"]
+                result = downloader.download(
+                    book_id=task["book_id"],
+                    output_dir=task["output_dir"],
+                    formats=task["formats"],
+                    selected_chapters=task["selected_chapters"],
+                    skip_images=task["skip_images"],
+                    chunk_config=task["chunk_config"],
+                    progress_callback=lambda progress: cls._set_job_progress(
+                        job_id,
+                        {
+                            "status": progress.status,
+                            "book_id": progress.book_id,
+                            "percentage": progress.percentage,
+                            "message": progress.message,
+                            "eta_seconds": progress.eta_seconds,
+                            "current_chapter": progress.current_chapter,
+                            "total_chapters": progress.total_chapters,
+                            "chapter_title": progress.chapter_title,
+                        },
+                    ),
+                    cancel_check=lambda: cls._is_cancel_requested(job_id),
+                )
+                cls._set_job_progress(
+                    job_id,
+                    {
+                        "status": "completed",
+                        "book_id": result.book_id,
+                        "title": result.title,
+                        "percentage": 100,
+                        **result.files,
+                    },
+                )
+            except Exception as error:
+                traceback.print_exc()
+                error_msg = str(error)
+                status = "cancelled" if "cancelled" in error_msg.lower() else "error"
+                cls._set_job_progress(job_id, {"status": status, "error": error_msg})
+            finally:
+                cls._download_queue.task_done()
 
     def _send_json(self, data: dict, status: int = 200):
         try:
@@ -379,6 +449,14 @@ def create_server(host: str = "localhost", port: int = 8000) -> ThreadingHTTPSer
     """
     kernel = create_default_kernel()
     DownloaderHandler.kernel = kernel
+    DownloaderHandler._download_jobs = {}
+    DownloaderHandler._download_queue = queue.Queue()
+    DownloaderHandler.download_progress = {}
+    threading.Thread(
+        target=DownloaderHandler._run_download_queue,
+        daemon=True,
+        name="download-queue",
+    ).start()
 
     server = ThreadingHTTPServer((host, port), DownloaderHandler)
     return server

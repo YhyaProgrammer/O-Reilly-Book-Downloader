@@ -24,6 +24,7 @@ Search for books on O'Reilly, retrieve book content using an authenticated sessi
 - 📃 **Plain Text Export** – Extract readable text.
 - 🔧 **JSON Export** – Export structured book content and metadata.
 - 🖥️ **Web Interface** – Search and manage downloads through a browser-based interface.
+- 🗂️ **Multi-Tab Downloads** – Open multiple web tabs and queue book downloads; jobs run one at a time using the same configured session cookies.
 - 🧩 **Plugin Architecture** – Extend functionality using independent Python plugins.
 
 ## 🖥️ Interface
@@ -36,6 +37,9 @@ The project includes a lightweight web interface for interacting with the downlo
 - Viewing book information.
 - Starting downloads.
 - Monitoring download progress.
+- Opening additional downloader tabs and tracking their queued downloads independently.
+
+Downloads submitted from any tab are queued by the server and processed sequentially. All tabs use the same locally configured O'Reilly session cookies; only download books you are authorized to access and save.
 
 ---
 
@@ -167,6 +171,7 @@ This project uses user-provided session cookies for authorized access.
 - 🔒 Never commit `cookies.json` or session credentials to GitHub.
 - 🚫 Never share authentication tokens publicly.
 - 🛡️ Keep credentials in local configuration files excluded through `.gitignore`.
+- 💾 Cookies saved through the web interface are stored locally and reloaded when the server starts, so restarting the app does not require entering them again. If the O'Reilly session itself expires, fresh cookies are still needed.
 
 Authentication and access must follow the applicable O'Reilly terms and account permissions.
 

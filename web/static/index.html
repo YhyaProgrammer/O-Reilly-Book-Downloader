@@ -90,6 +90,10 @@
                 </span>
             </div>
             <div class="flex items-center gap-3">
+                <span id="server-offline-note" class="server-offline-note hidden" role="status" aria-live="polite">
+                    <span class="server-offline-dot" aria-hidden="true"></span>
+                    Server unavailable — saved cookies are kept
+                </span>
                 <span class="header-note hidden sm:inline-flex">
                     <span class="header-note-dot"></span>
                     SEARCH · CONVERT · KEEP
@@ -110,6 +114,15 @@
             <p>Find a title, choose your format, and let your next great idea take root.</p>
         </section>
 
+        <nav class="workspace-tab-bar" aria-label="Downloader workspaces">
+            <div id="workspace-tabs" class="workspace-tabs" role="tablist" aria-label="Book search tabs"></div>
+            <button id="new-tab-btn" type="button" class="workspace-new-tab" title="Open another search tab">
+                <span aria-hidden="true">+</span>
+                <span>New tab</span>
+            </button>
+        </nav>
+
+        <div id="workspace-content">
         <!-- Search Section -->
         <section class="search-panel mb-10">
             <div class="relative group">
@@ -139,6 +152,7 @@
         <section id="search-results" class="space-y-3">
             <!-- Results populated by JavaScript -->
         </section>
+        </div>
     </main>
 
     <!-- Cookie Modal -->

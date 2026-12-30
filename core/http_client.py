@@ -28,7 +28,7 @@ class HttpClient:
 
     def _load_cookies(self, path: Path):
         with contextlib.suppress(json.JSONDecodeError, ValueError):
-            with open(path) as f:
+            with open(path, encoding="utf-8") as f:
                 cookies = json.load(f)
             if isinstance(cookies, dict):
                 # Keep all cookies, including the Akamai bot-management cookies

@@ -9,9 +9,15 @@ let selectedResultIndex = -1;
 let defaultOutputDir = '';
 let activeSearchRequest = 0;
 let activeSearchController = null;
+let searchTimeout = null;
+let healthCheckInProgress = false;
+let workspaceTabs = [];
+let activeWorkspaceTabId = null;
+let nextWorkspaceTabId = 1;
 const chaptersCache = {};
 
 const DOWNLOAD_PHASE_LABELS = {
+    queued: 'Waiting in download queue',
     starting: 'Warming up the book press',
     fetching_metadata: 'Fetching the book details',
     fetching_chapters: 'Gathering the chapters',
@@ -99,10 +105,11 @@ function startTypewriter() {
 }
 
 async function checkAuth() {
+    const loginBtn = document.getElementById('login-btn');
     try {
         const res = await fetch(`${API}/api/status`);
+        if (!res.ok) throw new Error(`Server returned HTTP ${res.status}`);
         const data = await res.json();
-        const loginBtn = document.getElementById('login-btn');
 
         if (data.valid) {
             loginBtn.classList.add('hidden');
@@ -111,6 +118,27 @@ async function checkAuth() {
         }
     } catch (err) {
         console.error('Auth check failed:', err);
+        loginBtn.classList.add('hidden');
+        checkServerHealth();
+    }
+}
+
+async function checkServerHealth() {
+    if (healthCheckInProgress) return;
+    healthCheckInProgress = true;
+    const loginBtn = document.getElementById('login-btn');
+    const offlineNote = document.getElementById('server-offline-note');
+    try {
+        const res = await fetch(`${API}/api/health`);
+        if (!res.ok) throw new Error(`Server returned HTTP ${res.status}`);
+        const wasOffline = !offlineNote.classList.contains('hidden');
+        offlineNote.classList.add('hidden');
+        if (wasOffline) await checkAuth();
+    } catch (err) {
+        loginBtn.classList.add('hidden');
+        offlineNote.classList.remove('hidden');
+    } finally {
+        healthCheckInProgress = false;
     }
 }
 
@@ -239,6 +267,7 @@ async function search(query) {
     } catch (err) {
         if (requestId !== activeSearchRequest) return;
         activeSearchController = null;
+        checkServerHealth();
         loader.classList.add('hidden');
         searchPanel.classList.remove('is-searching');
         container.innerHTML = `
@@ -878,6 +907,7 @@ async function download(cardElement) {
     const cancelBtn = cardElement.querySelector('.cancel-btn');
     const progressFill = cardElement.querySelector('.progress-fill');
 
+    cardElement.dataset.downloadJobId = '';
     progressSection.classList.remove('hidden');
     resultSection.classList.add('hidden');
     downloadBtn.classList.add('hidden');
@@ -922,8 +952,10 @@ async function download(cardElement) {
             return;
         }
 
-        pollProgress(cardElement);
+        cardElement.dataset.downloadJobId = result.job_id;
+        pollProgress(cardElement, result.job_id);
     } catch (err) {
+        checkServerHealth();
         cardElement.querySelector('.progress-status').textContent = 'Download failed. Please try again.';
         downloadBtn.classList.remove('hidden');
         cancelBtn.classList.add('hidden');
@@ -936,7 +968,11 @@ async function cancelDownload(cardElement) {
     cancelBtn.textContent = 'Cancelling...';
 
     try {
-        await fetch(`${API}/api/cancel`, { method: 'POST' });
+        await fetch(`${API}/api/cancel`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ job_id: cardElement.dataset.downloadJobId }),
+        });
     } catch (err) {
         console.error('Cancel request failed:', err);
     }
@@ -952,9 +988,9 @@ function formatETA(seconds) {
     return `${hours}h ${remainMins}m`;
 }
 
-async function pollProgress(cardElement) {
+async function pollProgress(cardElement, jobId) {
     try {
-        const res = await fetch(`${API}/api/progress`);
+        const res = await fetch(`${API}/api/progress?job_id=${encodeURIComponent(jobId)}`);
         const data = await res.json();
 
         const progressFill = cardElement.querySelector('.progress-fill');
@@ -1046,11 +1082,11 @@ async function pollProgress(cardElement) {
             resultSection.classList.add('hidden');
             downloadBtn.classList.add('hidden');
             cancelBtn.classList.remove('hidden');
-            setTimeout(() => pollProgress(cardElement), 500);
+            setTimeout(() => pollProgress(cardElement, jobId), 500);
         }
     } catch (err) {
         console.error('Progress polling failed:', err);
-        setTimeout(() => pollProgress(cardElement), 1000);
+        setTimeout(() => pollProgress(cardElement, jobId), 1000);
     }
 }
 
@@ -1122,11 +1158,133 @@ function updateSelectedResult() {
     }
 }
 
+function renderWorkspaceTabs() {
+    const tabsContainer = document.getElementById('workspace-tabs');
+    tabsContainer.replaceChildren();
+
+    workspaceTabs.forEach((tab, index) => {
+        const tabItem = document.createElement('div');
+        tabItem.className = 'workspace-tab-item';
+        if (tab.id === activeWorkspaceTabId) tabItem.classList.add('is-active');
+
+        const tabButton = document.createElement('button');
+        tabButton.type = 'button';
+        tabButton.className = 'workspace-tab';
+        tabButton.id = `workspace-tab-${tab.id}`;
+        tabButton.setAttribute('role', 'tab');
+        tabButton.setAttribute('aria-selected', String(tab.id === activeWorkspaceTabId));
+        tabButton.setAttribute('aria-controls', 'workspace-content');
+        tabButton.textContent = tab.label;
+        tabButton.onclick = () => activateWorkspaceTab(tab.id);
+        tabItem.appendChild(tabButton);
+
+        if (workspaceTabs.length > 1) {
+            const closeButton = document.createElement('button');
+            closeButton.type = 'button';
+            closeButton.className = 'workspace-tab-close';
+            closeButton.setAttribute('aria-label', `Close ${tab.label}`);
+            closeButton.title = `Close ${tab.label}`;
+            closeButton.textContent = '×';
+            closeButton.onclick = () => closeWorkspaceTab(tab.id);
+            tabItem.appendChild(closeButton);
+        }
+
+        tabsContainer.appendChild(tabItem);
+    });
+}
+
+function bindSearchInput(input) {
+    if (input.dataset.workspaceBound === 'true') return;
+    input.dataset.workspaceBound = 'true';
+    input.addEventListener('input', (event) => {
+        clearTimeout(searchTimeout);
+        activeSearchRequest += 1;
+        activeSearchController?.abort();
+        activeSearchController = null;
+        document.getElementById('search-loader').classList.add('hidden');
+        document.querySelector('.search-panel').classList.remove('is-searching');
+        const query = event.target.value.trim();
+        if (query.length >= 2) {
+            searchTimeout = setTimeout(() => search(query), 300);
+        } else {
+            document.getElementById('search-results').innerHTML = '';
+            currentExpandedCard = null;
+        }
+    });
+}
+
+function activateWorkspaceTab(tabId) {
+    if (tabId === activeWorkspaceTabId) return;
+
+    clearTimeout(searchTimeout);
+    activeSearchRequest += 1;
+    activeSearchController?.abort();
+    activeSearchController = null;
+    if (currentExpandedCard) collapseBook();
+
+    const content = document.getElementById('workspace-content');
+    const activeTab = workspaceTabs.find(tab => tab.id === activeWorkspaceTabId);
+    if (activeTab) {
+        while (content.firstChild) activeTab.content.appendChild(content.firstChild);
+    }
+
+    activeWorkspaceTabId = tabId;
+    const nextTab = workspaceTabs.find(tab => tab.id === tabId);
+    if (!nextTab) return;
+
+    content.appendChild(nextTab.content);
+    bindSearchInput(document.getElementById('search-input'));
+    renderWorkspaceTabs();
+    selectedResultIndex = -1;
+}
+
+function addWorkspaceTab() {
+    const activeContent = document.getElementById('workspace-content');
+    const searchPanel = activeContent.querySelector('.search-panel').cloneNode(true);
+    const searchResults = activeContent.querySelector('#search-results').cloneNode(false);
+    searchPanel.querySelector('#search-input').value = '';
+    searchPanel.querySelector('#search-loader').classList.add('hidden');
+    searchPanel.classList.remove('is-searching');
+
+    const content = document.createDocumentFragment();
+    content.append(searchPanel, searchResults);
+    const tabNumber = nextWorkspaceTabId++;
+    const tab = {
+        id: tabNumber,
+        label: `Search ${tabNumber}`,
+        content,
+    };
+    workspaceTabs.push(tab);
+    activateWorkspaceTab(tab.id);
+}
+
+function closeWorkspaceTab(tabId) {
+    if (workspaceTabs.length < 2) return;
+
+    const closingIndex = workspaceTabs.findIndex(tab => tab.id === tabId);
+    if (closingIndex < 0) return;
+    if (tabId === activeWorkspaceTabId) {
+        const nextTab = workspaceTabs[closingIndex === 0 ? 1 : closingIndex - 1];
+        activateWorkspaceTab(nextTab.id);
+    }
+    workspaceTabs = workspaceTabs.filter(tab => tab.id !== tabId);
+    renderWorkspaceTabs();
+}
+
 document.addEventListener('DOMContentLoaded', () => {
     // Auth
     checkAuth();
+    checkServerHealth();
+    setInterval(checkServerHealth, 5000);
     loadDefaultOutputDir();
     startTypewriter();
+    const initialContent = document.createDocumentFragment();
+    const workspaceContent = document.getElementById('workspace-content');
+    while (workspaceContent.firstChild) initialContent.appendChild(workspaceContent.firstChild);
+    workspaceTabs.push({ id: nextWorkspaceTabId, label: 'Search 1', content: initialContent });
+    document.getElementById('new-tab-btn').onclick = addWorkspaceTab;
+    activateWorkspaceTab(nextWorkspaceTabId);
+    nextWorkspaceTabId += 1;
 
     // Cookie modal
     document.getElementById('login-btn').onclick = showCookieModal;
@@ -1167,25 +1325,6 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // Search
-    let searchTimeout;
-    const searchInput = document.getElementById('search-input');
-
-    searchInput.addEventListener('input', (e) => {
-        clearTimeout(searchTimeout);
-        activeSearchRequest += 1;
-        activeSearchController?.abort();
-        activeSearchController = null;
-        document.getElementById('search-loader').classList.add('hidden');
-        document.querySelector('.search-panel').classList.remove('is-searching');
-        const query = e.target.value.trim();
-        if (query.length >= 2) {
-            searchTimeout = setTimeout(() => search(query), 300);
-        } else {
-            document.getElementById('search-results').innerHTML = '';
-            currentExpandedCard = null;
-        }
-    });
-
     // Click outside to collapse
     document.addEventListener('click', (e) => {
         if (currentExpandedCard
