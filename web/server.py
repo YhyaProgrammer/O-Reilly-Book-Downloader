@@ -43,6 +43,10 @@ class DownloaderHandler(SimpleHTTPRequestHandler):
         self.static_dir = Path(__file__).parent / "static"
         super().__init__(*args, directory=str(self.static_dir), **kwargs)
 
+    def end_headers(self):
+        self.send_header("Cache-Control", "no-cache, must-revalidate")
+        super().end_headers()
+
     def do_GET(self):
         parsed = urlparse(self.path)
         path = parsed.path

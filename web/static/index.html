@@ -71,7 +71,7 @@
         }
     </script>
 
-    <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="style.css?v=workspace-tabs-2">
 </head>
 <body class="min-h-screen flex flex-col bg-white font-sans text-zinc-900 antialiased">
     <!-- Header -->
@@ -115,7 +115,11 @@
         </section>
 
         <nav class="workspace-tab-bar" aria-label="Downloader workspaces">
-            <div id="workspace-tabs" class="workspace-tabs" role="tablist" aria-label="Book search tabs"></div>
+            <div id="workspace-tabs" class="workspace-tabs" role="tablist" aria-label="Book search tabs">
+                <div class="workspace-tab-item is-active">
+                    <button id="workspace-tab-1" type="button" class="workspace-tab" role="tab" aria-selected="true" aria-controls="workspace-content">Search 1</button>
+                </div>
+            </div>
             <button id="new-tab-btn" type="button" class="workspace-new-tab" title="Open another search tab">
                 <span aria-hidden="true">+</span>
                 <span>New tab</span>
@@ -219,6 +223,6 @@
         <a href="https://github.com/YhyaProgrammer" target="_blank" rel="noopener noreferrer" class="footer-credit">YhyaProgrammer</a>
     </footer>
 
-    <script src="app.js"></script>
+    <script src="app.js?v=workspace-tabs-2"></script>
 </body>
 </html>
